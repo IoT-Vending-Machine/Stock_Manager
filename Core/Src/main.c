@@ -53,13 +53,13 @@
 #define CIDER_PRODUCT_ID           2U      /* DB에서 사이다 product_id가 다르면 수정 */
 
 /* Refill behavior */
-#define REFILL_UNKNOWN_AS_EMPTY    0U      /* 0: SETSTOCK 미수신 시 보충 중단, 1: 0개로 보고 보충 */
+#define REFILL_UNKNOWN_AS_EMPTY    1U      /* 0: SETSTOCK 미수신 시 보충 중단, 1: 0개로 보고 보충 */
 #define PRODUCT_PLUS_STEPS         2000U   /* 재고 +1 = 모터 1바퀴. 실제 기구에 맞게 1000/2000/4096 등으로 조정 */
 #define PRODUCT_PLUS_DIR           1U      /* 1=CW, 0=CCW */
 #define STEPPER_STEP_INTERVAL_MS   1U      /* Stepper_Step(&myMotor, 1) 호출 간격 */
 
 /* Periodic tasks */
-#define SENSOR_PERIOD_MS           2000U
+#define SENSOR_PERIOD_MS           5000U
 #define RTC_POLL_PERIOD_MS         500U
 #define BLUE_BTN_ACTIVE_STATE      GPIO_PIN_RESET
 #define BLUE_BTN_DEBOUNCE_MS       50U
@@ -531,7 +531,6 @@ static void Stock_SetByProductId(int product_id, int remain)
 
 static void RefillAll_Request(const char *reason)
 {
-  uint16_t missingTotal = 0;
   char tx[96];
 
   if (refillStepLeft > 0)
@@ -541,51 +540,21 @@ static void RefillAll_Request(const char *reason)
     return;
   }
 
-  for (uint8_t i = 0; i < PRODUCT_COUNT; i++)
-  {
-    bool known = ((stockKnownMask & (uint8_t)(1U << i)) != 0U);
-
-    if (known)
-    {
-      if (stock[i] < MAX_STOCK)
-        missingTotal += (uint16_t)(MAX_STOCK - stock[i]);
-    }
-    else
-    {
-#if REFILL_UNKNOWN_AS_EMPTY
-      missingTotal += MAX_STOCK;
-#else
-      snprintf(tx, sizeof(tx), "[KJM_SQL]STM32@STOCK_UNKNOWN@%u\n", (unsigned)(i + PRODUCT_ID_FIRST));
-      BT_SendString(tx);
-      LCD_writeStringXY(0, 0, "STOCK UNKNOWN   ");
-      return;
-#endif
-    }
-  }
-
-  if (missingTotal == 0U)
-  {
-    snprintf(tx, sizeof(tx), "[KJM_SQL]STM32@REFILL_NONE@%s\n", reason ? reason : "UNKNOWN");
-    BT_SendString(tx);
-    LCD_writeStringXY(0, 0, "Stock Full      ");
-    return;
-  }
-
-  for (uint8_t i = 0; i < PRODUCT_COUNT; i++)
-    stock[i] = MAX_STOCK;
-  stockKnownMask = (uint8_t)((1U << PRODUCT_COUNT) - 1U);
-
-  /* 재고 1개가 채워질 때마다 스텝모터 1바퀴 */
-  Stepper_AddRevolutions(missingTotal);
-
-  /* DB도 전체 재고 10으로 맞춤: iot_server.c의 RESET 분기 사용 */
-  BT_SendString(DB_REFILL_CMD);
-
-  snprintf(tx, sizeof(tx), "[KJM_SQL]STM32@REFILL@%s@%u\n", reason ? reason : "UNKNOWN", (unsigned)missingTotal);
+  /*
+   * Blue Button은 STM32 내부 RAM 재고값으로 보충 여부를 판단하지 않습니다.
+   * 실제 기준은 MariaDB machine_products.stock입니다.
+   * 서버가 DB에서 부족 수량을 계산한 뒤 RESTOCK_RUN@localMissing@allMissing을 보내면,
+   * STM32는 localMissing 만큼 스텝모터를 회전합니다.
+   */
+  snprintf(tx, sizeof(tx), "[KJM_SQL]RESTOCK@%s@%d.%d@%d.%d\n",
+           reason ? reason : "UNKNOWN",
+           dht11Data.temp_byte1, dht11Data.temp_byte2,
+           dht11Data.rh_byte1, dht11Data.rh_byte2);
   BT_SendString(tx);
 
-  snprintf(tx, sizeof(tx), "REFILL x%u      ", (unsigned)missingTotal);
-  LCD_writeStringXY(0, 0, tx);
+  snprintf(tx, sizeof(tx), "[KJM_SQL]STM32@REFILL_REQ@%s\n", reason ? reason : "UNKNOWN");
+  BT_SendString(tx);
+  LCD_writeStringXY(0, 0, "REFILL REQUEST  ");
 }
 
 static void Stepper_AddRevolutions(uint16_t rev_count)
@@ -778,6 +747,37 @@ void bluetooth_Event(void)
   else if (!strcmp(cmd, "REFILL"))
   {
     RefillAll_Request("REMOTE");
+  }
+  else if (!strcmp(cmd, "RESTOCK_RUN"))
+  {
+    char *localStr = strtok(NULL, "@:");
+    char *allStr = strtok(NULL, "@:");
+    int localMissing = (localStr != NULL) ? atoi(localStr) : 0;
+    int allMissing   = (allStr   != NULL) ? atoi(allStr)   : localMissing;
+
+    if (localMissing < 0) localMissing = 0;
+    if (localMissing > 300) localMissing = 300;  /* safety guard */
+
+    for (uint8_t i = 0; i < PRODUCT_COUNT; i++)
+      stock[i] = MAX_STOCK;
+    stockKnownMask = (uint8_t)((1U << PRODUCT_COUNT) - 1U);
+
+    if (localMissing > 0)
+      Stepper_AddRevolutions((uint16_t)localMissing);
+
+    snprintf(sendBuf, sizeof(sendBuf), "[KJM_SQL]STM32@RESTOCK_RUN_OK@LOCAL@%d@ALL@%d\n",
+             localMissing, allMissing);
+    BT_SendString(sendBuf);
+
+    snprintf(sendBuf, sizeof(sendBuf), "REFILL x%d      ", localMissing);
+    LCD_writeStringXY(0, 0, sendBuf);
+  }
+  else if (!strcmp(cmd, "RESTOCK_OK") || !strcmp(cmd, "RESET_OK"))
+  {
+    for (uint8_t i = 0; i < PRODUCT_COUNT; i++)
+      stock[i] = MAX_STOCK;
+    stockKnownMask = (uint8_t)((1U << PRODUCT_COUNT) - 1U);
+    BT_SendString("[KJM_SQL]STM32@RESTOCK_OK\n");
   }
   else if (!strcmp(cmd, "RESET"))
   {
